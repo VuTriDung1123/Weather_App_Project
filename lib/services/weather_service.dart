@@ -1,11 +1,11 @@
 import 'dart:convert';
-import 'package:flutter_dotenv/flutter_dotenv.dart';
+import '../config/app_config.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
 import '../models/weather_model.dart';
 
 class WeatherService {
-  String apiKey = dotenv.env['WEATHER_API_KEY'] ?? '';
+  String get apiKey => AppConfig.apiKey;
 
   Future<WeatherModel> getWeather({double? lat, double? lon}) async {
     Position? position;

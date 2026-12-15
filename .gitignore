@@ -44,4 +44,20 @@ app.*.map.json
 /android/app/profile
 /android/app/release
 
+# Secrets & local environment files
 .env
+.env.*
+!.env.example
+
+# Android signing secrets
+*.jks
+*.keystore
+android/key.properties
+
+# Office lock/temp files
+~$*
+
+# Cloudflare Worker proxy local secrets & deps
+proxy/.dev.vars
+proxy/node_modules/
+proxy/.wrangler/

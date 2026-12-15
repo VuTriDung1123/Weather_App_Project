@@ -1,11 +1,23 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_dotenv/flutter_dotenv.dart'; // Import dòng này
+import 'config/app_config.dart';
 import 'screens/home_screen.dart';
+import 'services/notification_service.dart';
 
-void main() async {
-  // Thêm 2 dòng này ĐẦU TIÊN
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await dotenv.load(fileName: ".env");
+
+  // Safe background/notification initialization: never crash startup on unsupported platforms
+  if (!kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS)) {
+    try {
+      await NotificationService.initialize();
+      await NotificationService.scheduleWeatherCheck();
+    } catch (e) {
+      AppConfig.safeLog('Failed to initialize background notifications', e);
+    }
+  }
 
   runApp(const MyApp());
 }
@@ -15,9 +27,9 @@ class MyApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
+    return const MaterialApp(
       debugShowCheckedModeBanner: false,
-      home: const HomeScreen(),
+      home: HomeScreen(),
     );
   }
 }
