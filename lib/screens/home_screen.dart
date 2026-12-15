@@ -56,80 +56,22 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _loadData({double? lat, double? lon}) async {
     setState(() { _isLoading = true; _errorMessage = ''; });
     try {
-      final current = await _weatherService.getWeather(lat: lat, lon: lon);
-      final rawForecast = await _weatherService.getForecast(lat: lat, lon: lon);
-      _processData(current, rawForecast);
+      final bundle = await _weatherService.fetchWeatherBundle(lat: lat, lon: lon);
+      _dailyRepresentatives
+        ..clear()
+        ..addAll(bundle.dailyForecasts.map((d) => d.representative));
+      _hourlyData
+        ..clear()
+        ..addEntries(
+          bundle.dailyForecasts.map((d) => MapEntry(d.dateKey, d.hourly)),
+        );
+      if (!mounted) return;
       setState(() { _isLoading = false; _showForecastView = false; _currentIndex = 0; });
-      HomeWidgetUtils.updateWidget(current);
+      HomeWidgetUtils.updateWidget(bundle.current);
     } catch (e) {
+      if (!mounted) return;
       setState(() { _isLoading = false; _errorMessage = "Lỗi kết nối hoặc API Key."; });
     }
-  }
-
-  void _processData(WeatherModel current, List<WeatherModel> rawForecast) {
-    _hourlyData.clear();
-    _dailyRepresentatives.clear();
-    String todayKey = DateTime.now().toString().substring(0, 10);
-    Map<String, List<WeatherModel>> rawGrouped = {};
-
-    // Thêm current (bao gồm cả gió)
-    final currentModel = WeatherModel(
-      cityName: current.cityName,
-      temperature: current.temperature,
-      mainCondition: current.mainCondition,
-      iconCode: current.iconCode,
-      time: DateTime.now().toString(),
-      humidity: current.humidity,
-      windSpeed: current.windSpeed, // <--- Gió
-      windDeg: current.windDeg,     // <--- Hướng gió
-    );
-    rawGrouped[todayKey] = [currentModel];
-
-    for (var item in rawForecast) {
-      String dateKey = item.time!.substring(0, 10);
-      if (!rawGrouped.containsKey(dateKey)) rawGrouped[dateKey] = [];
-      rawGrouped[dateKey]!.add(item);
-    }
-
-    var sortedKeys = rawGrouped.keys.toList()..sort();
-    for (var key in sortedKeys) {
-      List<WeatherModel> rawList = rawGrouped[key]!;
-      if (key != todayKey && rawList.length < 4) continue;
-      _hourlyData[key] = _interpolateData(rawList);
-      if (key == todayKey) {
-        _dailyRepresentatives.add(currentModel);
-      } else {
-        var rep = _hourlyData[key]!.firstWhere((e) => e.time!.contains("12:00"), orElse: () => _hourlyData[key]![_hourlyData[key]!.length ~/ 2]);
-        _dailyRepresentatives.add(rep);
-      }
-    }
-  }
-
-  List<WeatherModel> _interpolateData(List<WeatherModel> input) {
-    if (input.isEmpty) return [];
-    input.sort((a, b) => a.time!.compareTo(b.time!));
-    List<WeatherModel> result = [];
-    for (int i = 0; i < input.length - 1; i++) {
-      WeatherModel start = input[i];
-      WeatherModel end = input[i + 1];
-      DateTime t1 = DateTime.parse(start.time!);
-      DateTime t2 = DateTime.parse(end.time!);
-      result.add(start);
-      int hoursDiff = t2.difference(t1).inHours;
-      for (int h = 1; h < hoursDiff; h++) {
-        double fraction = h / hoursDiff;
-        double newTemp = start.temperature + (end.temperature - start.temperature) * fraction;
-        int newHumid = (start.humidity + (end.humidity - start.humidity) * fraction).round();
-        double newWind = start.windSpeed + (end.windSpeed - start.windSpeed) * fraction; // Nội suy gió
-        DateTime newTime = t1.add(Duration(hours: h));
-        result.add(WeatherModel(
-            cityName: start.cityName, temperature: newTemp, mainCondition: start.mainCondition, iconCode: start.iconCode,
-            time: newTime.toString(), humidity: newHumid, windSpeed: newWind, windDeg: start.windDeg // Hướng gió giữ nguyên
-        ));
-      }
-    }
-    result.add(input.last);
-    return result;
   }
 
   // Hàm chuyển đổi độ sang hướng chữ (Bắc, Đông, Nam, Tây)
