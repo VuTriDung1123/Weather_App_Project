@@ -135,7 +135,10 @@ class _HomeScreenState extends State<HomeScreen> {
 
       _jumpPageSafely(0);
       await _storageService.saveWeatherCache(bundle);
-      await HomeWidgetUtils.updateWidget(bundle.current);
+      await HomeWidgetUtils.updateWidget(
+        bundle.current,
+        settings: _settingsController.settings,
+      );
     } on WeatherException catch (e) {
       AppConfig.safeLog('Weather load failed', e);
       await _handleLoadError(e.type, requestId, lat: lat, lon: lon);
