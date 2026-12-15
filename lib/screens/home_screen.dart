@@ -190,14 +190,52 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _openMapPicker() async {
+    final currentCenter = _bundle != null
+        ? LatLng(_bundle!.current.lat, _bundle!.current.lon)
+        : null;
     final result = await Navigator.push<Object?>(
       context,
       MaterialPageRoute(
-        builder: (context) => const MapScreen(),
+        builder: (context) => MapScreen(
+          initialCenter: currentCenter,
+          settings: _settingsController.settings,
+          weatherService: _weatherService,
+        ),
       ),
     );
     if (!mounted || result == null) return;
-    if (result is LatLng) {
+
+    if (result is MapPickResult) {
+      await _loadData(
+        lat: result.location.latitude,
+        lon: result.location.longitude,
+      );
+      if (result.shouldSave && mounted) {
+        final strings = AppStrings.of(_settingsController.settings.languageCode);
+        final resolvedName = _bundle?.current.cityName.isNotEmpty == true
+            ? _bundle!.current.cityName
+            : (result.placeName ?? '');
+        final resolvedCountry = _bundle?.current.country.isNotEmpty == true
+            ? _bundle!.current.country
+            : (result.country ?? '');
+        final added = await _storageService.addLocation(
+          SavedLocation(
+            name: resolvedName,
+            country: resolvedCountry,
+            lat: result.location.latitude,
+            lon: result.location.longitude,
+          ),
+        );
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              added ? strings.locationAdded : strings.locationExists,
+            ),
+          ),
+        );
+      }
+    } else if (result is LatLng) {
       await _loadData(lat: result.latitude, lon: result.longitude);
     }
   }
@@ -206,7 +244,11 @@ class _HomeScreenState extends State<HomeScreen> {
     final result = await Navigator.push<Object?>(
       context,
       MaterialPageRoute(
-        builder: (context) => const LocationListScreen(),
+        builder: (context) => LocationListScreen(
+          weatherService: _weatherService,
+          storageService: _storageService,
+          settings: _settingsController.settings,
+        ),
       ),
     );
     if (!mounted || result == null) return;
