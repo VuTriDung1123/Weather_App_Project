@@ -1,113 +1,258 @@
-import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:intl/intl.dart';
+import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
-import '../models/weather_model.dart';
+import '../config/app_config.dart';
+import '../controllers/settings_controller.dart';
+import '../models/app_settings.dart';
+import '../models/weather_bundle.dart';
+import '../services/storage_service.dart';
 import '../services/weather_service.dart';
+import '../utils/app_strings.dart';
 import '../utils/asset_helper.dart';
 import '../utils/home_widget_utils.dart';
-import 'location_list_screen.dart'; // Màn hình list mới
+import '../utils/weather_formatter.dart';
+import '../widgets/hourly_forecast_strip.dart';
+import '../widgets/live_city_clock.dart';
+import '../widgets/weather_error_view.dart';
+import '../widgets/weather_metrics_grid.dart';
+import 'location_list_screen.dart';
 import 'map_screen.dart';
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+  final WeatherService? weatherService;
+  final StorageService? storageService;
+  final SettingsController? settingsController;
+  final VoidCallback? onOpenSettings;
+
+  const HomeScreen({
+    super.key,
+    this.weatherService,
+    this.storageService,
+    this.settingsController,
+    this.onOpenSettings,
+  });
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  final _weatherService = WeatherService();
+  late final WeatherService _weatherService;
+  late final StorageService _storageService;
+  late final SettingsController _settingsController;
+  late final bool _ownsSettingsController;
+  late final PageController _pageController;
 
-  List<WeatherModel> _dailyRepresentatives = [];
-  Map<String, List<WeatherModel>> _hourlyData = {};
-
+  WeatherBundle? _bundle;
   bool _isLoading = true;
-  String _errorMessage = '';
+  WeatherErrorType? _errorType;
   bool _showForecastView = false;
   int _currentIndex = 0;
-  String _currentTimeStr = '';
-  Timer? _timer;
+
+  double? _selectedLat;
+  double? _selectedLon;
+  int _activeRequestId = 0;
+  String _lastLoadedLanguage = 'vi';
 
   @override
   void initState() {
     super.initState();
-    _loadData();
-    _startClock();
+    _weatherService = widget.weatherService ?? WeatherService();
+    _storageService = widget.storageService ?? StorageService();
+    _ownsSettingsController = widget.settingsController == null;
+    _settingsController =
+        widget.settingsController ?? SettingsController(storageService: _storageService);
+    _settingsController.addListener(_onSettingsChanged);
+    _pageController = PageController(initialPage: 0);
+
+    _bootstrap();
+  }
+
+  Future<void> _bootstrap() async {
+    if (_ownsSettingsController) {
+      await _settingsController.load();
+    }
+    _lastLoadedLanguage = _settingsController.settings.languageCode;
+    await _loadData();
+  }
+
+  void _onSettingsChanged() {
+    if (!mounted) return;
+    final newLang = _settingsController.settings.languageCode;
+    setState(() {});
+    // Reload weather descriptions in the newly selected language if language changed
+    if (newLang != _lastLoadedLanguage && !_isLoading) {
+      _lastLoadedLanguage = newLang;
+      _loadData(lat: _selectedLat, lon: _selectedLon);
+    }
   }
 
   @override
   void dispose() {
-    _timer?.cancel();
+    _settingsController.removeListener(_onSettingsChanged);
+    if (_ownsSettingsController) {
+      _settingsController.dispose();
+    }
+    _pageController.dispose();
     super.dispose();
   }
 
-  void _startClock() {
-    _updateTime();
-    _timer = Timer.periodic(const Duration(seconds: 1), (Timer t) => _updateTime());
-  }
+  Future<void> _loadData({
+    double? lat,
+    double? lon,
+    bool showFullLoading = true,
+  }) async {
+    final requestId = ++_activeRequestId;
+    final lang = _settingsController.settings.languageCode;
 
-  void _updateTime() {
-    final DateTime now = DateTime.now();
-    final String formattedTime = DateFormat('HH:mm').format(now);
-    setState(() => _currentTimeStr = formattedTime);
-  }
+    if (mounted) {
+      setState(() {
+        _selectedLat = lat;
+        _selectedLon = lon;
+        if (showFullLoading || _bundle == null) {
+          _isLoading = true;
+        }
+        _errorType = null;
+      });
+    }
 
-  Future<void> _loadData({double? lat, double? lon}) async {
-    setState(() { _isLoading = true; _errorMessage = ''; });
     try {
-      final bundle = await _weatherService.fetchWeatherBundle(lat: lat, lon: lon);
-      _dailyRepresentatives
-        ..clear()
-        ..addAll(bundle.dailyForecasts.map((d) => d.representative));
-      _hourlyData
-        ..clear()
-        ..addEntries(
-          bundle.dailyForecasts.map((d) => MapEntry(d.dateKey, d.hourly)),
-        );
-      if (!mounted) return;
-      setState(() { _isLoading = false; _showForecastView = false; _currentIndex = 0; });
-      HomeWidgetUtils.updateWidget(bundle.current);
+      final bundle = await _weatherService.fetchWeatherBundle(
+        lat: lat,
+        lon: lon,
+        lang: lang,
+      );
+      if (!mounted || requestId != _activeRequestId) return;
+
+      _lastLoadedLanguage = lang;
+      setState(() {
+        _bundle = bundle;
+        _isLoading = false;
+        _errorType = null;
+        _showForecastView = false;
+        _currentIndex = 0;
+      });
+
+      _jumpPageSafely(0);
+      await _storageService.saveWeatherCache(bundle);
+      await HomeWidgetUtils.updateWidget(bundle.current);
+    } on WeatherException catch (e) {
+      AppConfig.safeLog('Weather load failed', e);
+      await _handleLoadError(e.type, requestId, lat: lat, lon: lon);
     } catch (e) {
-      if (!mounted) return;
-      setState(() { _isLoading = false; _errorMessage = "Lỗi kết nối hoặc API Key."; });
+      AppConfig.safeLog('Unexpected weather load error', e);
+      await _handleLoadError(WeatherErrorType.unknown, requestId, lat: lat, lon: lon);
     }
   }
 
-  // Hàm chuyển đổi độ sang hướng chữ (Bắc, Đông, Nam, Tây)
-  String _getWindDirection(int deg) {
-    const directions = ['Bắc (N)', 'Đông Bắc (NE)', 'Đông (E)', 'Đông Nam (SE)', 'Nam (S)', 'Tây Nam (SW)', 'Tây (W)', 'Tây Bắc (NW)'];
-    int index = ((deg + 22.5) % 360) ~/ 45; // Chia 45 độ 1 góc
-    return directions[index];
+  Future<void> _handleLoadError(
+    WeatherErrorType type,
+    int requestId, {
+    double? lat,
+    double? lon,
+  }) async {
+    // Try falling back to cached offline weather for connectivity/timeout/server issues
+    final canFallbackToCache = type == WeatherErrorType.noInternet ||
+        type == WeatherErrorType.timeout ||
+        type == WeatherErrorType.serverError ||
+        type == WeatherErrorType.rateLimited;
+
+    if (canFallbackToCache) {
+      final cached = await _storageService.loadWeatherCache(lat: lat, lon: lon) ??
+          await _storageService.loadWeatherCache();
+      if (!mounted || requestId != _activeRequestId) return;
+      if (cached != null) {
+        setState(() {
+          _bundle = cached.copyWith(isFromCache: true);
+          _isLoading = false;
+          _errorType = null;
+          _currentIndex = 0;
+        });
+        _jumpPageSafely(0);
+        return;
+      }
+    }
+
+    if (!mounted || requestId != _activeRequestId) return;
+    setState(() {
+      _isLoading = false;
+      _errorType = type;
+    });
   }
 
-  LinearGradient _getBackgroundGradient(String iconCode) {
-    bool isNight = iconCode.contains('n');
-    if (isNight) return const LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [Color(0xFF0F2027), Color(0xFF203A43), Color(0xFF2C5364)]);
-    if (iconCode.contains('09') || iconCode.contains('10') || iconCode.contains('11')) return const LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [Color(0xFF4B79A1), Color(0xFF283E51)]);
-    return const LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [Color(0xFF2980B9), Color(0xFF6DD5FA)]);
+  void _jumpPageSafely(int index) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_pageController.hasClients) {
+        _pageController.jumpToPage(index);
+      }
+    });
+  }
+
+  Future<void> _openMapPicker() async {
+    final result = await Navigator.push<Object?>(
+      context,
+      MaterialPageRoute(
+        builder: (context) => const MapScreen(),
+      ),
+    );
+    if (!mounted || result == null) return;
+    if (result is LatLng) {
+      await _loadData(lat: result.latitude, lon: result.longitude);
+    }
+  }
+
+  Future<void> _openLocationList() async {
+    final result = await Navigator.push<Object?>(
+      context,
+      MaterialPageRoute(
+        builder: (context) => const LocationListScreen(),
+      ),
+    );
+    if (!mounted || result == null) return;
+    if (result is LatLng) {
+      await _loadData(lat: result.latitude, lon: result.longitude);
+    }
+  }
+
+  Future<void> _refreshCurrent() {
+    return _loadData(
+      lat: _selectedLat,
+      lon: _selectedLon,
+      showFullLoading: false,
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    String currentIconCode = _dailyRepresentatives.isNotEmpty ? _dailyRepresentatives[_currentIndex].iconCode : '01d';
-    String cityName = _dailyRepresentatives.isNotEmpty ? _dailyRepresentatives[0].cityName : 'Loading...';
+    final settings = _settingsController.settings;
+    final strings = AppStrings.of(settings.languageCode);
+    final days = _bundle?.dailyForecasts ?? const <DailyForecast>[];
+    final safeIndex = days.isEmpty ? 0 : _currentIndex.clamp(0, days.length - 1);
+    final activeIconCode =
+        days.isNotEmpty ? days[safeIndex].representative.iconCode : '01d';
+    final cityName = _bundle != null
+        ? _bundle!.current.displayCityName
+        : (_isLoading ? strings.loading : strings.appTitle);
 
     return Scaffold(
-      body: Container(
-        decoration: BoxDecoration(gradient: _getBackgroundGradient(currentIconCode)),
+      body: AnimatedContainer(
+        duration: const Duration(milliseconds: 450),
+        decoration: BoxDecoration(
+          gradient: AssetHelper.getBackgroundGradient(activeIconCode),
+        ),
         child: SafeArea(
-          child: _isLoading
-              ? const Center(child: CircularProgressIndicator(color: Colors.white))
-              : _errorMessage.isNotEmpty
-              ? Center(child: Text(_errorMessage, style: const TextStyle(color: Colors.white)))
-              : Padding(
-            padding: const EdgeInsets.all(20.0),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 14, 20, 12),
             child: Column(
               children: [
-                _buildHeader(cityName),
-                const SizedBox(height: 10),
-                Expanded(child: _showForecastView ? _buildForecastListView() : _buildSwipeView()),
+                _buildHeader(cityName, strings),
+                if (_bundle?.isFromCache == true)
+                  _buildOfflineBanner(_bundle!, strings),
+                const SizedBox(height: 8),
+                Expanded(
+                  child: _buildBody(days, safeIndex, settings, strings),
+                ),
               ],
             ),
           ),
@@ -116,127 +261,530 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _buildHeader(String cityName) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        Expanded(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const Row(children: [Icon(Icons.location_on, color: Colors.white, size: 16), SizedBox(width: 4), Text("Location", style: TextStyle(color: Colors.white70, fontSize: 14))]),
-            Text(cityName, style: const TextStyle(color: Colors.white, fontSize: 24, fontWeight: FontWeight.bold), overflow: TextOverflow.ellipsis),
-          ]),
-        ),
-        Row(
-          children: [
-            // Nút Menu mở danh sách địa điểm
-            IconButton(
-                tooltip: "Danh sách địa điểm",
-                onPressed: () async {
-                  final result = await Navigator.push(context, MaterialPageRoute(builder: (context) => const LocationListScreen()));
-                  if (result != null && result is LatLng) {
-                    _loadData(lat: result.latitude, lon: result.longitude); // Load lại theo điểm chọn trong list
-                  }
-                },
-                icon: const Icon(Icons.list, color: Colors.white, size: 30)
-            ),
-            IconButton(tooltip: "Vị trí của tôi", onPressed: () => _loadData(), icon: const Icon(Icons.my_location, color: Colors.white, size: 28)),
-          ],
-        )
-      ],
-    );
-  }
+  Widget _buildOfflineBanner(WeatherBundle bundle, AppStrings strings) {
+    final cachedLocal = bundle.fetchedAtUtc
+        .toUtc()
+        .add(Duration(seconds: bundle.current.timezoneOffsetSeconds));
+    final timeStr = WeatherFormatter.formatHourMinute(cachedLocal);
 
-  Widget _buildSwipeView() {
-    final PageController controller = PageController(initialPage: _currentIndex);
-    return PageView.builder(
-      controller: controller,
-      itemCount: _dailyRepresentatives.length,
-      onPageChanged: (index) => setState(() => _currentIndex = index),
-      itemBuilder: (context, index) => _buildSingleDayCard(_dailyRepresentatives[index]),
-    );
-  }
-
-  Widget _buildSingleDayCard(WeatherModel weather) {
-    DateTime date = DateTime.parse(weather.time!);
-    String formattedDate = DateFormat('EEEE, d MMMM').format(date);
-    String localIconPath = AssetHelper.getLocalIconPath(weather.iconCode);
-    String? thermometerPath = AssetHelper.getThermometerIcon(weather.temperature);
-    List<WeatherModel> hours = _hourlyData[weather.time!.substring(0, 10)] ?? [];
-
-    // Hướng gió
-    String windDir = _getWindDirection(weather.windDeg);
-
-    return SingleChildScrollView(
-      child: Column(
+    return Container(
+      margin: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: Colors.amber.withValues(alpha: 0.22),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.amberAccent.withValues(alpha: 0.5)),
+      ),
+      child: Row(
         children: [
-          const SizedBox(height: 20),
-          Text(_currentTimeStr, style: const TextStyle(fontSize: 45, fontWeight: FontWeight.w300, color: Colors.white)),
-          Text(formattedDate, style: const TextStyle(color: Colors.white70, fontSize: 18)),
-          const SizedBox(height: 20),
-          Container(decoration: BoxDecoration(boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.2), blurRadius: 20, offset: const Offset(0, 10))]), child: Image.asset(localIconPath, height: 160)),
-          const SizedBox(height: 10),
-          Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-            if (thermometerPath != null) Padding(padding: const EdgeInsets.only(right: 15), child: Image.asset(thermometerPath, height: 70)),
-            Text('${weather.temperature.round()}°', style: const TextStyle(fontSize: 100, fontWeight: FontWeight.bold, color: Colors.white)),
-          ]),
-          Text(weather.mainCondition, style: const TextStyle(fontSize: 28, color: Colors.white70)),
-
-          // --- HÀNG THÔNG TIN MỚI: ĐỘ ẨM & GIÓ ---
-          const SizedBox(height: 20),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              // Độ ẩm
-              Row(children: [const Icon(Icons.water_drop, color: Colors.lightBlueAccent, size: 20), const SizedBox(width: 5), Text("${weather.humidity}%", style: const TextStyle(color: Colors.white70, fontSize: 16))]),
-              const SizedBox(width: 25), // Khoảng cách
-              // Gió
-              Row(children: [const Icon(Icons.air, color: Colors.white70, size: 20), const SizedBox(width: 5), Text("${weather.windSpeed.toStringAsFixed(1)} m/s ($windDir)", style: const TextStyle(color: Colors.white70, fontSize: 16))]),
-            ],
+          const Icon(Icons.cloud_off, color: Colors.amberAccent, size: 16),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              strings.offlineBanner(timeStr),
+              style: const TextStyle(color: Colors.white, fontSize: 12),
+            ),
           ),
-
-          const SizedBox(height: 40),
-          Align(alignment: Alignment.centerLeft, child: Text("Hourly Forecast (24h)", style: TextStyle(color: Colors.white.withOpacity(0.8), fontSize: 18, fontWeight: FontWeight.bold))),
-          const SizedBox(height: 10),
-          SizedBox(height: 150, child: ListView.builder(scrollDirection: Axis.horizontal, itemCount: hours.length, itemBuilder: (context, index) {
-            final h = hours[index];
-            final timeDisplay = DateFormat('HH:mm').format(DateTime.parse(h.time!));
-            return Container(width: 90, margin: const EdgeInsets.only(right: 10), padding: const EdgeInsets.all(10), decoration: BoxDecoration(color: Colors.white.withOpacity(0.1), borderRadius: BorderRadius.circular(15), border: Border.all(color: Colors.white.withOpacity(0.1))), child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-              Text(timeDisplay, style: const TextStyle(color: Colors.white70)),
-              const SizedBox(height: 5),
-              Image.asset(AssetHelper.getLocalIconPath(h.iconCode), width: 35),
-              Text('${h.temperature.round()}°', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
-              Text('${h.windSpeed.round()} m/s', style: const TextStyle(color: Colors.grey, fontSize: 10)), // Gió trong list giờ
-            ]));
-          })),
-          const SizedBox(height: 30),
-          GestureDetector(onTap: () { setState(() { _showForecastView = true; }); }, child: Container(padding: const EdgeInsets.symmetric(horizontal: 25, vertical: 15), decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(30), boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.3), blurRadius: 10, offset: const Offset(0, 5))]), child: const Row(mainAxisSize: MainAxisSize.min, children: [Text("Forecast report", style: TextStyle(color: Colors.blue, fontWeight: FontWeight.bold, fontSize: 16)), SizedBox(width: 10), Icon(Icons.arrow_upward, color: Colors.blue)]))),
-          const SizedBox(height: 20),
+          InkWell(
+            onTap: _refreshCurrent,
+            child: const Icon(Icons.refresh, color: Colors.white, size: 18),
+          ),
         ],
       ),
     );
   }
 
-  Widget _buildForecastListView() {
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      GestureDetector(onTap: () { setState(() { _showForecastView = false; }); }, child: const Row(children: [Icon(Icons.arrow_back_ios, color: Colors.white, size: 18), SizedBox(width: 5), Text("Back", style: TextStyle(color: Colors.white70))])),
-      const SizedBox(height: 20), const Text("Next 5 Days", style: TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.bold)), const SizedBox(height: 20),
-      Expanded(child: ListView.builder(itemCount: _dailyRepresentatives.length, itemBuilder: (context, index) {
-        final day = _dailyRepresentatives[index];
-        DateTime date = DateTime.parse(day.time!);
-        String dayName = index == 0 ? "Today" : DateFormat('EEEE').format(date);
-        String shortDate = DateFormat('dd/MM').format(date);
-        bool isSelected = index == _currentIndex;
-        return GestureDetector(onTap: () { setState(() { _currentIndex = index; _showForecastView = false; }); }, child: Container(margin: const EdgeInsets.only(bottom: 12), padding: const EdgeInsets.symmetric(vertical: 15, horizontal: 20), decoration: BoxDecoration(color: isSelected ? Colors.white : Colors.white.withOpacity(0.15), borderRadius: BorderRadius.circular(15)), child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-          SizedBox(width: 100, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(dayName, style: TextStyle(color: isSelected ? Colors.blue : Colors.white, fontWeight: FontWeight.bold, fontSize: 16)), Text(shortDate, style: TextStyle(color: isSelected ? Colors.blue.withOpacity(0.7) : Colors.white54, fontSize: 12))])),
-          // Đầy đủ Gió + Độ ẩm trong List
-          Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
-            Row(children: [Icon(Icons.water_drop, size: 12, color: isSelected ? Colors.blue : Colors.white70), Text('${day.humidity}%', style: TextStyle(color: isSelected ? Colors.blue : Colors.white70, fontSize: 12))]),
-            Row(children: [Icon(Icons.air, size: 12, color: isSelected ? Colors.blue : Colors.white70), Text('${day.windSpeed.round()}m/s', style: TextStyle(color: isSelected ? Colors.blue : Colors.white70, fontSize: 12))]),
-          ]),
-          Image.asset(AssetHelper.getLocalIconPath(day.iconCode), width: 40),
-          Text('${day.temperature.round()}°', style: TextStyle(color: isSelected ? Colors.blue : Colors.white, fontWeight: FontWeight.bold, fontSize: 20)),
-        ])));
-      })),
-    ]);
+  Widget _buildHeader(String cityName, AppStrings strings) {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.location_on, color: Colors.white, size: 15),
+                  const SizedBox(width: 4),
+                  Text(
+                    strings.locationLabel,
+                    style: const TextStyle(color: Colors.white70, fontSize: 13),
+                  ),
+                ],
+              ),
+              Text(
+                cityName,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 22,
+                  fontWeight: FontWeight.bold,
+                ),
+                overflow: TextOverflow.ellipsis,
+                maxLines: 1,
+              ),
+            ],
+          ),
+        ),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            IconButton(
+              tooltip: strings.tooltipMap,
+              onPressed: _openMapPicker,
+              icon: const Icon(Icons.map_outlined, color: Colors.white, size: 25),
+            ),
+            IconButton(
+              tooltip: strings.tooltipSavedLocations,
+              onPressed: _openLocationList,
+              icon: const Icon(Icons.list_alt_rounded, color: Colors.white, size: 25),
+            ),
+            IconButton(
+              tooltip: strings.tooltipMyLocation,
+              onPressed: () => _loadData(),
+              icon: const Icon(Icons.my_location, color: Colors.white, size: 24),
+            ),
+            if (widget.onOpenSettings != null)
+              IconButton(
+                tooltip: strings.tooltipSettings,
+                onPressed: widget.onOpenSettings,
+                icon: const Icon(Icons.settings_outlined, color: Colors.white, size: 24),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildBody(
+    List<DailyForecast> days,
+    int safeIndex,
+    AppSettings settings,
+    AppStrings strings,
+  ) {
+    if (_isLoading && _bundle == null) {
+      return const Center(
+        child: CircularProgressIndicator(color: Colors.white),
+      );
+    }
+
+    if (_errorType != null && _bundle == null) {
+      return WeatherErrorView(
+        errorType: _errorType!,
+        strings: strings,
+        onRetry: () => _loadData(lat: _selectedLat, lon: _selectedLon),
+        onPickOnMap: _openMapPicker,
+        onOpenLocationSettings: Geolocator.openLocationSettings,
+        onOpenAppSettings: Geolocator.openAppSettings,
+      );
+    }
+
+    if (days.isEmpty) {
+      return WeatherErrorView(
+        errorType: WeatherErrorType.unknown,
+        strings: strings,
+        onRetry: () => _loadData(lat: _selectedLat, lon: _selectedLon),
+        onPickOnMap: _openMapPicker,
+      );
+    }
+
+    if (_showForecastView) {
+      return _buildForecastListView(days, safeIndex, settings, strings);
+    }
+
+    return PageView.builder(
+      controller: _pageController,
+      itemCount: days.length,
+      onPageChanged: (index) {
+        if (mounted && index != _currentIndex) {
+          setState(() => _currentIndex = index);
+        }
+      },
+      itemBuilder: (context, index) {
+        return _buildSingleDayCard(
+          days[index],
+          isToday: index == 0,
+          settings: settings,
+          strings: strings,
+        );
+      },
+    );
+  }
+
+  Widget _buildSingleDayCard(
+    DailyForecast daily, {
+    required bool isToday,
+    required AppSettings settings,
+    required AppStrings strings,
+  }) {
+    final weather = daily.representative;
+    final formattedDate = WeatherFormatter.formatFullDate(
+      weather.cityLocalTime,
+      isVi: settings.isVietnamese,
+    );
+    final localIconPath = AssetHelper.getLocalIconPath(weather.iconCode);
+    final thermometerPath = AssetHelper.getThermometerIcon(
+      weather.temperature,
+      hotThresholdC: settings.hotAlertThresholdC,
+      coldThresholdC: settings.coldAlertThresholdC,
+    );
+    final conditionLabel = weather.description.isNotEmpty
+        ? WeatherFormatter.capitalizeFirst(weather.description)
+        : weather.mainCondition;
+
+    return RefreshIndicator(
+      color: const Color(0xFF1E5F8A),
+      backgroundColor: Colors.white,
+      onRefresh: _refreshCurrent,
+      child: SingleChildScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        child: Column(
+          children: [
+            const SizedBox(height: 10),
+            if (isToday)
+              LiveCityClock(
+                timezoneOffsetSeconds: weather.timezoneOffsetSeconds,
+              )
+            else
+              Text(
+                WeatherFormatter.formatWeekday(
+                  weather.cityLocalTime,
+                  isVi: settings.isVietnamese,
+                ),
+                style: const TextStyle(
+                  fontSize: 32,
+                  fontWeight: FontWeight.w400,
+                  color: Colors.white,
+                ),
+              ),
+            const SizedBox(height: 6),
+            Text(
+              formattedDate,
+              style: const TextStyle(color: Colors.white70, fontSize: 16),
+            ),
+            const SizedBox(height: 18),
+            Container(
+              decoration: BoxDecoration(
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.2),
+                    blurRadius: 24,
+                    offset: const Offset(0, 12),
+                  ),
+                ],
+              ),
+              child: Image.asset(localIconPath, height: 150),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                if (thermometerPath != null)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 12),
+                    child: Image.asset(thermometerPath, height: 64),
+                  ),
+                Text(
+                  WeatherFormatter.formatTemp(
+                    weather.temperature,
+                    settings.temperatureUnit,
+                  ),
+                  style: const TextStyle(
+                    fontSize: 92,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white,
+                    height: 1.0,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              conditionLabel,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 22,
+                color: Colors.white,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '${strings.feelsLike} ${WeatherFormatter.formatTemp(weather.feelsLike, settings.temperatureUnit, showUnitLetter: true)}  •  H: ${WeatherFormatter.formatTemp(daily.tempMax, settings.temperatureUnit)}  L: ${WeatherFormatter.formatTemp(daily.tempMin, settings.temperatureUnit)}',
+              style: const TextStyle(color: Colors.white70, fontSize: 14),
+            ),
+            const SizedBox(height: 26),
+            HourlyForecastStrip(
+              hours: daily.hourly,
+              settings: settings,
+              isToday: isToday,
+            ),
+            const SizedBox(height: 24),
+            WeatherMetricsGrid(
+              weather: weather,
+              airQuality: _bundle?.airQuality,
+              settings: settings,
+              showAirQuality: isToday,
+            ),
+            const SizedBox(height: 26),
+            GestureDetector(
+              onTap: () => setState(() => _showForecastView = true),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(30),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.25),
+                      blurRadius: 12,
+                      offset: const Offset(0, 5),
+                    ),
+                  ],
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      strings.forecastReport,
+                      style: const TextStyle(
+                        color: Color(0xFF1E5F8A),
+                        fontWeight: FontWeight.bold,
+                        fontSize: 15,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    const Icon(Icons.calendar_month, color: Color(0xFF1E5F8A), size: 20),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 24),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildForecastListView(
+    List<DailyForecast> days,
+    int safeIndex,
+    AppSettings settings,
+    AppStrings strings,
+  ) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: () {
+            setState(() => _showForecastView = false);
+            _jumpPageSafely(safeIndex);
+          },
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.arrow_back_ios, color: Colors.white, size: 17),
+                const SizedBox(width: 4),
+                Text(
+                  strings.back,
+                  style: const TextStyle(color: Colors.white, fontSize: 15),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Text(
+          strings.nextDaysTitle(days.length),
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 22,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        const SizedBox(height: 14),
+        Expanded(
+          child: RefreshIndicator(
+            color: const Color(0xFF1E5F8A),
+            backgroundColor: Colors.white,
+            onRefresh: _refreshCurrent,
+            child: ListView.builder(
+              itemCount: days.length,
+              itemBuilder: (context, index) {
+                final daily = days[index];
+                final day = daily.representative;
+                final dayName = index == 0
+                    ? strings.today
+                    : WeatherFormatter.formatWeekday(
+                        day.cityLocalTime,
+                        isVi: settings.isVietnamese,
+                      );
+                final shortDate =
+                    WeatherFormatter.formatShortDate(day.cityLocalTime);
+                final isSelected = index == safeIndex;
+                final popPercent = (daily.maxPop * 100).round();
+
+                return GestureDetector(
+                  onTap: () {
+                    setState(() {
+                      _currentIndex = index;
+                      _showForecastView = false;
+                    });
+                    _jumpPageSafely(index);
+                  },
+                  child: Container(
+                    margin: const EdgeInsets.only(bottom: 12),
+                    padding: const EdgeInsets.symmetric(
+                      vertical: 14,
+                      horizontal: 16,
+                    ),
+                    decoration: BoxDecoration(
+                      color: isSelected
+                          ? Colors.white
+                          : Colors.white.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          flex: 3,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                dayName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: isSelected
+                                      ? const Color(0xFF1E5F8A)
+                                      : Colors.white,
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 15,
+                                ),
+                              ),
+                              Text(
+                                shortDate,
+                                style: TextStyle(
+                                  color: isSelected
+                                      ? const Color(0xFF1E5F8A)
+                                          .withValues(alpha: 0.7)
+                                      : Colors.white70,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Expanded(
+                          flex: 2,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            children: [
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.end,
+                                children: [
+                                  Icon(
+                                    Icons.water_drop,
+                                    size: 12,
+                                    color: isSelected
+                                        ? const Color(0xFF1E5F8A)
+                                        : Colors.lightBlueAccent,
+                                  ),
+                                  const SizedBox(width: 2),
+                                  Text(
+                                    popPercent >= 5
+                                        ? '$popPercent%'
+                                        : '${daily.avgHumidity}%',
+                                    style: TextStyle(
+                                      color: isSelected
+                                          ? const Color(0xFF1E5F8A)
+                                          : Colors.white70,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.end,
+                                children: [
+                                  Icon(
+                                    Icons.air,
+                                    size: 12,
+                                    color: isSelected
+                                        ? const Color(0xFF1E5F8A)
+                                        : Colors.white70,
+                                  ),
+                                  const SizedBox(width: 2),
+                                  Text(
+                                    WeatherFormatter.formatWindCompact(
+                                      day.windSpeed,
+                                      settings.windSpeedUnit,
+                                    ),
+                                    style: TextStyle(
+                                      color: isSelected
+                                          ? const Color(0xFF1E5F8A)
+                                          : Colors.white70,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Image.asset(
+                          AssetHelper.getLocalIconPath(day.iconCode),
+                          width: 38,
+                          height: 38,
+                        ),
+                        const SizedBox(width: 10),
+                        SizedBox(
+                          width: 68,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            children: [
+                              Text(
+                                WeatherFormatter.formatTemp(
+                                  daily.tempMax,
+                                  settings.temperatureUnit,
+                                ),
+                                style: TextStyle(
+                                  color: isSelected
+                                      ? const Color(0xFF1E5F8A)
+                                      : Colors.white,
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 17,
+                                ),
+                              ),
+                              Text(
+                                WeatherFormatter.formatTemp(
+                                  daily.tempMin,
+                                  settings.temperatureUnit,
+                                ),
+                                style: TextStyle(
+                                  color: isSelected
+                                      ? const Color(0xFF1E5F8A)
+                                          .withValues(alpha: 0.65)
+                                      : Colors.white70,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      ],
+    );
   }
 }
