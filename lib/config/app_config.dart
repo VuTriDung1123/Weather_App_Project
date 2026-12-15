@@ -54,13 +54,13 @@ class AppConfig {
     var text = input?.toString() ?? '';
     if (text.isEmpty) return text;
 
-    text = text.replaceAll(
+    text = text.replaceAllMapped(
       RegExp(r'(appid=)[^&\s]+', caseSensitive: false),
-      r'$1***REDACTED***',
+      (m) => '${m.group(1)}***REDACTED***',
     );
-    text = text.replaceAll(
+    text = text.replaceAllMapped(
       RegExp(r'(token=)[^&\s]+', caseSensitive: false),
-      r'$1***REDACTED***',
+      (m) => '${m.group(1)}***REDACTED***',
     );
     if (apiKey.isNotEmpty) {
       text = text.replaceAll(apiKey, '***REDACTED***');
