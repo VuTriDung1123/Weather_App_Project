@@ -17,6 +17,7 @@ import '../widgets/weather_error_view.dart';
 import '../widgets/weather_metrics_grid.dart';
 import 'location_list_screen.dart';
 import 'map_screen.dart';
+import 'settings_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   final WeatherService? weatherService;
@@ -80,6 +81,12 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!mounted) return;
     final newLang = _settingsController.settings.languageCode;
     setState(() {});
+    if (_bundle != null) {
+      HomeWidgetUtils.updateWidget(
+        _bundle!.current,
+        settings: _settingsController.settings,
+      );
+    }
     // Reload weather descriptions in the newly selected language if language changed
     if (newLang != _lastLoadedLanguage && !_isLoading) {
       _lastLoadedLanguage = newLang;
@@ -260,6 +267,22 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Future<void> _openSettings() async {
+    if (widget.onOpenSettings != null) {
+      widget.onOpenSettings!();
+      return;
+    }
+    await Navigator.push<void>(
+      context,
+      MaterialPageRoute(
+        builder: (context) => SettingsScreen(
+          settingsController: _settingsController,
+          storageService: _storageService,
+        ),
+      ),
+    );
+  }
+
   Future<void> _refreshCurrent() {
     return _loadData(
       lat: _selectedLat,
@@ -388,12 +411,11 @@ class _HomeScreenState extends State<HomeScreen> {
               onPressed: () => _loadData(),
               icon: const Icon(Icons.my_location, color: Colors.white, size: 24),
             ),
-            if (widget.onOpenSettings != null)
-              IconButton(
-                tooltip: strings.tooltipSettings,
-                onPressed: widget.onOpenSettings,
-                icon: const Icon(Icons.settings_outlined, color: Colors.white, size: 24),
-              ),
+            IconButton(
+              tooltip: strings.tooltipSettings,
+              onPressed: _openSettings,
+              icon: const Icon(Icons.settings_outlined, color: Colors.white, size: 24),
+            ),
           ],
         ),
       ],
